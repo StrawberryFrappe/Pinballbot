@@ -1,0 +1,10 @@
+mss
+numpy
+psutil
+pywin32
+Pillow
+opencv-python
+torch
+pydirectinput
+ultralytics
+onnxruntime-directml
