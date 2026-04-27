@@ -181,5 +181,9 @@ class GameState:
 
 
     @property
+    def last_ball_seen_time(self) -> float:
+        return self.last_valid_ball_time
+
+    @property
     def should_restart(self) -> bool:
         return self.phase == GamePhase.GAME_OVER
