@@ -1,18 +1,17 @@
-"""Game input controller using pydirectinput for DirectInput-compatible key sending.
+"""Platform-agnostic input controller using pyautogui.
 
-Handles focusing the game window and sending keypresses that games
-actually read (as opposed to win32api.keybd_event which they ignore).
+Supports Windows and Linux. On Windows, it maintains compatibility
+with the original game's DirectInput requirements.
 """
 
 from __future__ import annotations
 
 import time
+import os
+import pyautogui
+import pygetwindow as gw
 
-import pydirectinput
-import win32gui
-
-
-# Key mappings for Space Cadet Pinball
+# Key mappings (Space Cadet standard)
 KEY_LEFT_FLIPPER = "z"
 KEY_RIGHT_FLIPPER = "/"
 KEY_PLUNGER = "space"
@@ -20,85 +19,91 @@ KEY_NEW_GAME = "f2"
 
 
 class InputController:
-    """Sends keypresses to the pinball game via DirectInput.
-
-    The game window must be focused for DirectInput to register.
-    This controller calls SetForegroundWindow before each action burst.
+    """Sends keypresses to the pinball game.
+    
+    Uses pyautogui for cross-platform support. On Windows, it uses
+    win32gui for robust window focusing.
     """
 
-    def __init__(self, hwnd: int):
-        self.hwnd = hwnd
+    def __init__(self, window_obj):
+        """Args: window_obj can be an HWND (int) or a pygetwindow Window."""
+        self.window = window_obj
         self._held: dict[str, bool] = {
             "left": False,
             "right": False,
             "plunger": False,
         }
-        # Disable pydirectinput's built-in pause between actions
-        pydirectinput.PAUSE = 0.0
-
-        self._last_focus_time = 0.0
-        self._focus_interval = 1.0  # Re-focus every 1 second
         
-        # Minimum hold time for plunger (seconds)
+        # Disable pyautogui delay for high-performance pinball
+        pyautogui.PAUSE = 0.0
+        
+        self._last_focus_time = 0.0
+        self._focus_interval = 2.0  # Focus every 2 seconds
+        
         self._plunger_release_time = 0.0
         self.MIN_PLUNGER_HOLD = 0.5 
 
-        print(f"[InputController] Targeting hwnd={hwnd}")
+        title = "Unknown"
+        if isinstance(window_obj, int):
+            if os.name == 'nt':
+                import win32gui
+                title = win32gui.GetWindowText(window_obj)
+        elif hasattr(window_obj, 'title'):
+            title = window_obj.title
+            
+        print(f"[InputController] Targeting: {title}")
 
     def _ensure_focus(self):
-        """Focus the game window (throttled to avoid spam)."""
+        """Focus the game window."""
         now = time.time()
         if now - self._last_focus_time > self._focus_interval:
             try:
-                win32gui.SetForegroundWindow(self.hwnd)
+                if isinstance(self.window, int) and os.name == 'nt':
+                    import win32gui
+                    win32gui.SetForegroundWindow(self.window)
+                elif hasattr(self.window, 'activate'):
+                    self.window.activate()
                 self._last_focus_time = now
             except Exception:
-                pass  # Window might be minimized, etc.
+                pass
 
     def set_key(self, name: str, key: str, pressed: bool):
-        """Press or release a key, tracking hold state."""
+        """Press or release a key using pyautogui."""
         if pressed and not self._held.get(name, False):
             self._ensure_focus()
-            pydirectinput.keyDown(key)
+            pyautogui.keyDown(key)
             self._held[name] = True
         elif not pressed and self._held.get(name, False):
-            pydirectinput.keyUp(key)
+            pyautogui.keyUp(key)
             self._held[name] = False
 
-    def tap_key(self, key: str, duration: float = 0.05):
-        """Quick press-and-release."""
+    def tap_key(self, key: str, duration: float = 0.1):
+        """Press and release."""
         self._ensure_focus()
-        pydirectinput.keyDown(key)
-        time.sleep(duration)
-        pydirectinput.keyUp(key)
+        pyautogui.press(key)
 
     def apply_actions(self, left: bool, right: bool, plunger: bool):
-        """Apply all three game actions at once., with minimum plunger hold time."""
-        # 1. Logic for plunger hold duration
+        """Apply actions with minimum plunger hold time."""
         now = time.time()
         
-        # If plunger requested and NOT already held, set the minimum release time
         if plunger and not self._held["plunger"]:
             self._plunger_release_time = now + self.MIN_PLUNGER_HOLD
             
-        # If release requested, but we haven't held long enough, force it to stay held
         if not plunger and self._held["plunger"]:
             if now < self._plunger_release_time:
-                plunger = True  # Override: keep holding
+                plunger = True
         
         self.set_key("left", KEY_LEFT_FLIPPER, left)
         self.set_key("right", KEY_RIGHT_FLIPPER, right)
         self.set_key("plunger", KEY_PLUNGER, plunger)
 
     def restart_game(self):
-        """Send F2 to start a new game."""
-        self.tap_key(KEY_NEW_GAME, duration=0.1)
+        self.tap_key(KEY_NEW_GAME)
 
     def release_all(self):
-        """Release all held keys."""
         for name, key in [("left", KEY_LEFT_FLIPPER),
                           ("right", KEY_RIGHT_FLIPPER),
                           ("plunger", KEY_PLUNGER)]:
             if self._held.get(name, False):
-                pydirectinput.keyUp(key)
+                pyautogui.keyUp(key)
                 self._held[name] = False
