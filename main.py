@@ -1,10 +1,11 @@
 """Pinballbot entry point.
 
-Follows a strict Perception -> Decision -> Action -> Observation loop.
+Platform-agnostic (Windows/Linux).
 """
 
 import argparse
 import cv2
+import os
 
 from image_recog import screen_capture
 from player.env import PinballEnv
@@ -13,7 +14,9 @@ from player.env import PinballEnv
 def parse_args():
     p = argparse.ArgumentParser(description="Run Pinballbot")
     p.add_argument("--exe-path", default=r"H:\\p\\pinball.exe",
-                   help="Path to pinball.exe")
+                   help="Path to pinball.exe (Windows only)")
+    p.add_argument("--title", default="Pinball",
+                   help="Title search query for the game window (Windows/Linux)")
     p.add_argument("--mode", choices=["watch", "record", "play", "train"],
                    default="watch")
     p.add_argument("--tracker", choices=["classic", "nn"], default="classic")
@@ -23,17 +26,28 @@ def parse_args():
 def main():
     args = parse_args()
 
-    windows = screen_capture.find_windows_by_exe(args.exe_path)
+    # 1. Find Window (Platform-Agnostic)
+    windows = []
+    
+    # Try EXE search on Windows
+    if os.name == 'nt' and args.exe_path:
+        windows = screen_capture.find_windows_by_exe(args.exe_path)
+    
+    # Fallback/Primary Title search
     if not windows:
-        print("No windows found.")
+        windows = screen_capture.find_windows_by_title(args.title)
+
+    if not windows:
+        print(f"No windows found matching '{args.title}' or EXE path.")
         return
 
-    hwnd = screen_capture.choose_window(windows)
-    if hwnd is None:
+    target_window = screen_capture.choose_window(windows)
+    if target_window is None:
         print("No window chosen.")
         return
 
-    env = PinballEnv(hwnd, tracker=args.tracker)
+    # 2. Setup Environment
+    env = PinballEnv(target_window, tracker=args.tracker)
     env.setup_debug_windows()
 
     # --- Mode setup ---
@@ -47,7 +61,7 @@ def main():
 
     elif args.mode in ("play", "train"):
         from player.ppo_agent import PinballAgent
-        agent = PinballAgent(hwnd=hwnd, training=(args.mode == "train"))
+        agent = PinballAgent(window=target_window, training=(args.mode == "train"))
         print(f"\n=== {args.mode.upper()} MODE ===\n")
 
     # --- Main loop ---
@@ -57,22 +71,20 @@ def main():
             action = (False, False, False)
             extra_lines = []
 
-            # 1. Decision (Action Choice)
+            # Decision
             if args.mode == "record" and recorder:
                 action = recorder.record_frame(obs.ball_stats, obs.game_w, obs.game_h, obs.diff)
             elif agent is not None:
                 action = agent.act(obs)
                 extra_lines = agent.get_overlay_lines()
 
-            # 2. Action (Environment Step)
-            # This is now the ONLY call to env.step(), preventing the 'Reward Thief' bug.
+            # Step
             next_obs, signals, _ = env.step(action)
 
-            # 3. Observation (Learning)
+            # Observe
             if agent is not None and args.mode == "train":
                 agent.observe(signals, obs.game_phase)
 
-            # Update current observation
             obs = next_obs
 
             # Watchdog & Render

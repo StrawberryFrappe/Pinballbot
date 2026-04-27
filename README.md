@@ -106,7 +106,26 @@ python main.py --mode train --tracker nn
 
 ---
 
+## 🐧 Linux Support
+
+PinballBot is platform-agnostic. To run it on Linux:
+
+### 1. The Game (Native Port)
+Do not use Wine for the best experience. Instead, install the **Space Cadet SDL2 Port**:
+- **Flatpak:** `flatpak install flathub com.github.k4zmu2a.spacecadetpinball`
+- **Manual:** Follow [k4zmu2a/SpaceCadetPinball](https://github.com/k4zmu2a/SpaceCadetPinball) instructions.
+- **Assets:** Copy `PINBALL.DAT` and other assets from your Windows install to the game's data folder.
+
+### 2. The Bot
+The bot uses `pyautogui` and `pygetwindow` for cross-platform compatibility.
+```bash
+# Search for the native port window
+python main.py --mode play --title "Space Cadet"
+```
+
+---
+
 ## 📈 Status
 Portfolio project on standby. Core features work, but RL rewards need more tuning for better scores.
 
-*Planned: Linux compatibility and OCR score reading.*
+*Platform-agnostic refactor complete: Supports Windows & Linux.*

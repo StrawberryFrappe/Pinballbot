@@ -1,9 +1,6 @@
 """Unified PinballAgent: Decides actions using the 4-block architecture.
 
-Block 1 (YOLO) + Block 2 (Diff) -> Block 3 (State) + Block 4 (Vision) -> Decision.
-
-In training mode, it stores transitions and optimizes weights via PPO.
-In play mode, it performs inference only.
+Now platform-agnostic (supports Windows HWNDs and pygetwindow objects).
 """
 
 from __future__ import annotations
@@ -21,13 +18,14 @@ from player.ppo import PPOTrainer
 class PinballAgent:
     """Unified agent implementing the 4-block decision logic."""
 
-    def __init__(self, hwnd: int, training: bool = False):
+    def __init__(self, window, training: bool = False):
+        """Args: window can be an HWND or a pygetwindow Window."""
         self.training = training
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         print(f"[PinballAgent] Device: {self.device} | Mode: {'TRAIN' if training else 'PLAY'}")
 
         self.model = ActorCritic().to(self.device)
-        self.input = InputController(hwnd)
+        self.input = InputController(window)
 
         self._trainer: PPOTrainer | None = None
         if training:
@@ -38,7 +36,6 @@ class PinballAgent:
             trainer.load_checkpoint()
             self.model.eval()
 
-        # Storage for the current step's metadata (to be used in observe() later)
         self._last_state_vec = None
         self._last_diff_processed = None
         self._last_action_np = None
@@ -46,11 +43,6 @@ class PinballAgent:
         self._last_value = None
 
     def act(self, obs: Observation) -> tuple[bool, bool, bool]:
-        """Decide an action based on the 4-block architecture.
-
-        This method performs inference (Decision Head). If in training mode,
-        it caches the results to be paired with a reward in observe().
-        """
         left = right = plunger = False
         phase = obs.game_phase
 
@@ -58,24 +50,20 @@ class PinballAgent:
             self.input.restart_game()
             return left, right, plunger
 
-        # Preprocess Blocks 1 & 2
         state_vec = preprocess_state(obs.ball_stats, obs.game_w, obs.game_h)
         diff_processed = preprocess_diff(obs.diff)
 
         if phase in (GamePhase.LAUNCHING, GamePhase.PLAYING) and state_vec is not None:
-            # Prepare tensors for late fusion
             diff_t = torch.tensor(diff_processed, device=self.device).unsqueeze(0).unsqueeze(0)
             state_t = torch.tensor(state_vec, device=self.device).unsqueeze(0)
 
             with torch.no_grad():
-                # Blocks 3 & 4 + Decision Head
                 action, log_prob, _, value = self.model.get_action_and_value(diff_t, state_t)
 
             action_np = action.squeeze(0).cpu().numpy()
             left, right, plunger = bool(action_np[0]), bool(action_np[1]), bool(action_np[2])
 
             if self.training:
-                # Cache for the upcoming observe() call
                 self._last_state_vec = state_vec
                 self._last_diff_processed = diff_processed
                 self._last_action_np = action_np
@@ -86,23 +74,15 @@ class PinballAgent:
         return left, right, plunger
 
     def observe(self, signals: RewardSignals, game_phase: GamePhase):
-        """Record the outcome of the last action taken.
-
-        Restores the 'Reward Thief' by correctly pairing the last action with
-        the resulting reward signal from the environment.
-        """
         if not self.training or self._trainer is None or self._last_state_vec is None:
             return
 
-        # Handle Ball Drained (Terminal Penalty)
         if signals.ball_drained:
             self._trainer.store_transition(
                 self._last_diff_processed, self._last_state_vec, np.zeros(3),
                 self._trainer.BALL_LOST_PENALTY, 0.0, 0.0, True,
             )
-            print(f"[Agent] Ball drained - penalty {self._trainer.BALL_LOST_PENALTY}")
 
-        # Compute Shaped Reward
         reward = self._trainer.compute_reward(
             signals.score_delta,
             ball_lost=False,
@@ -111,12 +91,6 @@ class PinballAgent:
             is_launching=(game_phase == GamePhase.LAUNCHING),
         )
 
-        if signals.launched:
-            print(f"[Agent] Launched! +{self._trainer.LAUNCH_REWARD}")
-        if signals.score_delta > 0:
-            print(f"[Agent] Score +{signals.score_delta} -> reward +{reward:.2f}")
-
-        # Store transition for PPO rollout
         self._trainer.store_transition(
             self._last_diff_processed, self._last_state_vec, self._last_action_np,
             reward, self._last_value, self._last_log_prob, False,
