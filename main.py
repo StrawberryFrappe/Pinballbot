@@ -1,10 +1,10 @@
 """Pinballbot entry point.
 
 Modes:
-    watch  — observe ball tracking only
-    record — record human play
-    play   — rule-based or BC agent plays
-    train  — PPO agent trains in real-time
+    watch  — observe ball tracking only (no agent)
+    record — record human play for behavioral cloning pre-training
+    play   — inference-only agent (ActorCritic from PPO checkpoint)
+    train  — live PPO training (ActorCritic updates in real-time)
 """
 
 import argparse
@@ -21,7 +21,7 @@ def parse_args():
     p.add_argument("--mode", choices=["watch", "record", "play", "train"],
                    default="watch")
     p.add_argument("--tracker", choices=["classic", "nn"], default="classic",
-                   help="Ball tracker backend")
+                   help="Ball tracker: classic (Hough) or nn (YOLOv8)")
     return p.parse_args()
 
 
@@ -30,7 +30,7 @@ def main():
 
     windows = screen_capture.find_windows_by_exe(args.exe_path)
     if not windows:
-        print("No windows found for that executable.")
+        print("No windows found. Is the game running?")
         return
 
     hwnd = screen_capture.choose_window(windows)
@@ -42,23 +42,23 @@ def main():
     env.setup_debug_windows()
 
     # --- Mode setup ---
-    recorder = agent = ppo_agent = input_ctrl = None
+    recorder = None
+    agent = None
 
     if args.mode == "record":
         from player.recorder import HumanRecorder
         recorder = HumanRecorder()
-        print("\n=== RECORDING MODE ===\nPress Q to stop.\n")
+        print("\n=== RECORD MODE — Press Q to stop. ===\n")
 
     elif args.mode == "play":
-        from player.agent import PinballAgent
-        agent = PinballAgent(hwnd=hwnd)
-        print("\n=== PLAY MODE ===\nPress Q to stop.\n")
+        from player.ppo_agent import PinballAgent
+        agent = PinballAgent(hwnd=hwnd, training=False)
+        print("\n=== PLAY MODE — Press Q to stop. ===\n")
 
     elif args.mode == "train":
-        from player.ppo_agent import PPOAgent
-        ppo_agent = PPOAgent(hwnd=hwnd)
-        input_ctrl = ppo_agent.input
-        print(f"\n=== TRAIN MODE ({ppo_agent.device}) ===\nPress Q to stop.\n")
+        from player.ppo_agent import PinballAgent
+        agent = PinballAgent(hwnd=hwnd, training=True)
+        print(f"\n=== TRAIN MODE ({agent.device}) — Press Q to stop. ===\n")
 
     else:
         print("\n=== WATCH MODE ===\n")
@@ -71,28 +71,24 @@ def main():
             extra_lines = []
 
             if args.mode == "record" and recorder:
-                diff = obs.diff
-                action = recorder.record_frame(obs.ball_stats, obs.game_w, obs.game_h, diff)
+                action = recorder.record_frame(obs.ball_stats, obs.game_w, obs.game_h, obs.diff)
 
-            elif args.mode == "play" and agent:
-                info = agent.act(obs.ball_stats, obs.game_w, obs.game_h, obs.ui_region)
-                action = (info["left"], info["right"], info["plunger"])
-
-            elif args.mode == "train" and ppo_agent:
-                # Attach signals so PPOAgent can read them
-                _, signals, _ = env.step(action)
+            elif agent is not None:
+                # Compute reward signals and attach to obs for the agent
+                _, signals, _ = env._compute_signals(obs)
                 obs._signals = signals
-                action = ppo_agent.act(obs)
-                extra_lines = ppo_agent.get_train_stats()
+                action = agent.act(obs)
+                extra_lines = agent.get_overlay_lines()
 
-            obs, signals, done = env.step(action)
+            obs, _, _ = env.step(action)
 
-            # Watchdog
+            # Watchdog: auto-restart if ball disappears too long
+            input_ctrl = agent.input if agent else None
             if env.handle_session_watchdog(input_ctrl):
                 break
 
-            # Render debug windows
-            env.render(obs, action, mode_label=args.mode.upper(), extra_lines=extra_lines)
+            env.render(obs, action, mode_label=args.mode.upper(),
+                       extra_lines=extra_lines)
 
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
@@ -103,10 +99,8 @@ def main():
         if recorder:
             recorder.close()
         if agent:
-            agent.release_all()
-        if ppo_agent:
-            ppo_agent.save()
-            ppo_agent.release()
+            agent.save()
+            agent.release()
         env.close()
         cv2.destroyAllWindows()
 

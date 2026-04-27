@@ -1,15 +1,15 @@
 """Multi-Modal Actor-Critic for PPO-based pinball play.
 
-Architecture:
-  Vision Branch (CNN): 84×84 diff mask → 128-d feature
-  State Branch  (MLP): 7-float ball state → 64-d feature
-  Decision Head:       192-d fused → Actor (3 logits) + Critic (1 value)
+Architecture (3 blocks):
+  Block 1 — VisionBranch (CNN):  84×84 diff mask → 512-d feature
+  Block 2 — StateBranch  (MLP):  7-float ball state → 128-d feature
+  Block 3 — DecisionHead (MLP):  640-d fused → Actor (3 logits) + Critic (1 value)
 
-Also includes the simple PinballNet MLP for backward compatibility,
-and preprocessing utilities.
+YOLO is a fixed external sensor that provides ball position to StateBranch.
+VisionBranch and DecisionHead are the only blocks that learn during PPO training.
+
+Preprocessing utilities for both branches are defined here.
 """
-
-import os
 
 import cv2
 import torch
@@ -21,7 +21,7 @@ import numpy as np
 
 VEL_SCALE = 1000.0
 ACC_SCALE = 50000.0
-DIFF_SIZE = 84  # Input resolution for CNN
+DIFF_SIZE = 84  # Input resolution for VisionBranch CNN
 
 
 def preprocess_state(ball_stats: dict, frame_w: int, frame_h: int) -> np.ndarray | None:
@@ -53,15 +53,14 @@ def preprocess_diff(diff_frame: np.ndarray) -> np.ndarray:
     """Resize a diff mask to 84×84 and normalize to [0, 1].
 
     Args:
-        diff_frame: Grayscale diff image (any size)
+        diff_frame: Grayscale diff image (any size), or None.
 
     Returns:
-        np.ndarray of shape (84, 84), float32, range [0, 1]
+        np.ndarray of shape (84, 84), float32, range [0, 1].
     """
     if diff_frame is None:
         return np.zeros((DIFF_SIZE, DIFF_SIZE), dtype=np.float32)
 
-    # Ensure grayscale
     if len(diff_frame.shape) == 3:
         diff_frame = cv2.cvtColor(diff_frame, cv2.COLOR_BGR2GRAY)
 
@@ -70,35 +69,13 @@ def preprocess_diff(diff_frame: np.ndarray) -> np.ndarray:
     return resized.astype(np.float32) / 255.0
 
 
-# ---------- Simple MLP (backward compat with BC trainer) -----------------
-
-class PinballNet(nn.Module):
-    """Simple MLP that maps game state to binary actions (for BC)."""
-
-    def __init__(self, input_dim: int = 7, hidden: int = 128, output_dim: int = 3):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, hidden),
-            nn.ReLU(),
-            nn.Linear(hidden, hidden),
-            nn.ReLU(),
-            nn.Linear(hidden, hidden // 2),
-            nn.ReLU(),
-            nn.Linear(hidden // 2, output_dim),
-            nn.Sigmoid(),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
-
-
-# ---------- Vision Branch (CNN) ------------------------------------------
+# ---------- Block 1: VisionBranch (CNN) ----------------------------------
 
 class VisionBranch(nn.Module):
-    """3-layer CNN processing the 84×84 diff mask.
+    """CNN that encodes the 84×84 diff mask into a feature vector.
 
-    Architecture follows the Nature DQN paper (Mnih et al., 2015)
-    but adapted for single-channel input.
+    Learns to extract motion and lighting patterns from the game frame.
+    Architecture follows the Nature DQN paper (Mnih et al., 2015).
     """
 
     def __init__(self, out_features: int = 512):
@@ -121,10 +98,14 @@ class VisionBranch(nn.Module):
         return torch.relu(self.fc(h))
 
 
-# ---------- State Branch (MLP) -------------------------------------------
+# ---------- Block 2: StateBranch (MLP) -----------------------------------
 
 class StateBranch(nn.Module):
-    """2-layer MLP processing the 7-float ball state vector."""
+    """MLP that encodes the 7-float ball state (from YOLO tracker) into a feature vector.
+
+    YOLO is a fixed sensor — this branch learns to compress its output
+    into a form useful for the decision head.
+    """
 
     def __init__(self, input_dim: int = 7, out_features: int = 128):
         super().__init__()
@@ -140,14 +121,15 @@ class StateBranch(nn.Module):
         return self.net(x)
 
 
-# ---------- Multi-Modal Actor-Critic for PPO ------------------------------
+# ---------- Block 3: ActorCritic (Decision Head) -------------------------
 
 class ActorCritic(nn.Module):
-    """Late-fusion multi-modal Actor-Critic.
+    """Late-fusion multi-modal Actor-Critic (Block 3).
 
-    Fuses Vision (CNN on diff mask) + State (MLP on ball tracking)
-    into a shared decision representation, then splits into
-    actor (action logits) and critic (state value) heads.
+    Fuses Block 1 (VisionBranch) + Block 2 (StateBranch) outputs,
+    then splits into:
+      - Actor: 3 binary action logits (left flipper, right flipper, plunger)
+      - Critic: scalar state value for PPO advantage estimation
     """
 
     VISION_DIM = 512
@@ -160,7 +142,6 @@ class ActorCritic(nn.Module):
         self.vision = VisionBranch(out_features=self.VISION_DIM)
         self.state = StateBranch(input_dim=state_dim, out_features=self.STATE_DIM)
 
-        # Decision head (fused)
         self.decision = nn.Sequential(
             nn.Linear(self.FUSED_DIM, 512),
             nn.ReLU(),
@@ -170,58 +151,24 @@ class ActorCritic(nn.Module):
 
         self.actor = nn.Linear(256, n_actions)
         self.critic = nn.Linear(256, 1)
-
         self.n_actions = n_actions
 
     def forward(self, diff_img: torch.Tensor, state_vec: torch.Tensor):
-        """Forward pass.
-
-        Args:
-            diff_img:  [batch, 1, 84, 84] normalized diff mask
-            state_vec: [batch, 7] ball state
-
-        Returns:
-            logits: [batch, n_actions]
-            value:  [batch]
-        """
-        v_feat = self.vision(diff_img)
-        s_feat = self.state(state_vec)
-        fused = torch.cat([v_feat, s_feat], dim=-1)
+        """Args: diff_img [B,1,84,84], state_vec [B,7]. Returns: logits [B,3], value [B]."""
+        fused = torch.cat([self.vision(diff_img), self.state(state_vec)], dim=-1)
         decision = self.decision(fused)
-
-        logits = self.actor(decision)
-        value = self.critic(decision).squeeze(-1)
-        return logits, value
+        return self.actor(decision), self.critic(decision).squeeze(-1)
 
     def get_action_and_value(self, diff_img: torch.Tensor, state_vec: torch.Tensor,
                              action: torch.Tensor | None = None):
-        """Sample actions and compute log-probs + entropy + value.
-
-        Args:
-            diff_img:  [batch, 1, 84, 84]
-            state_vec: [batch, 7]
-            action:    optional pre-chosen action [batch, n_actions]
-
-        Returns:
-            action, log_prob, entropy, value
-        """
+        """Sample or evaluate actions. Returns: action, log_prob, entropy, value."""
         logits, value = self.forward(diff_img, state_vec)
-        probs = torch.sigmoid(logits)
-
-        dist = torch.distributions.Bernoulli(probs=probs)
-
+        dist = torch.distributions.Bernoulli(probs=torch.sigmoid(logits))
         if action is None:
             action = dist.sample()
-
-        log_prob = dist.log_prob(action).sum(dim=-1)
-        entropy = dist.entropy().sum(dim=-1)
-
-        return action, log_prob, entropy, value
+        return action, dist.log_prob(action).sum(dim=-1), dist.entropy().sum(dim=-1), value
 
     def get_value(self, diff_img: torch.Tensor, state_vec: torch.Tensor) -> torch.Tensor:
-        """Get state value only (for bootstrapping)."""
-        v_feat = self.vision(diff_img)
-        s_feat = self.state(state_vec)
-        fused = torch.cat([v_feat, s_feat], dim=-1)
-        decision = self.decision(fused)
-        return self.critic(decision).squeeze(-1)
+        """Get state value only (for bootstrapping in PPO)."""
+        fused = torch.cat([self.vision(diff_img), self.state(state_vec)], dim=-1)
+        return self.critic(self.decision(fused)).squeeze(-1)

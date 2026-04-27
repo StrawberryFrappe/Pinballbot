@@ -1,7 +1,10 @@
-"""PPO Agent: encapsulates the train-mode loop logic from main.py.
+"""Unified agent for both play and train modes.
 
-Owns the ActorCritic model, PPOTrainer, and InputController.
-Exposes a clean act(obs) -> action interface consistent with PinballAgent.
+Uses the 3-block ActorCritic architecture:
+  Block 1 (VisionBranch) + Block 2 (StateBranch) → Block 3 (DecisionHead)
+
+In play mode  (training=False): runs inference only, no gradient updates.
+In train mode (training=True):  stores transitions and runs PPO updates.
 """
 
 from __future__ import annotations
@@ -16,32 +19,46 @@ from player.model import ActorCritic, preprocess_state, preprocess_diff
 from player.ppo import PPOTrainer
 
 
-class PPOAgent:
-    """Online PPO agent that acts and learns from live gameplay.
+class PinballAgent:
+    """Single agent interface for play and train modes.
 
-    All reward calculation, transition storage, and update logic
-    that previously lived in main.py now lives here.
+    Args:
+        hwnd:     Window handle for the game.
+        training: If True, stores transitions and runs PPO updates.
     """
 
-    def __init__(self, hwnd: int):
+    def __init__(self, hwnd: int, training: bool = False):
+        self.training = training
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        print(f"[PPOAgent] Device: {self.device}")
+        print(f"[PinballAgent] Device: {self.device} | Mode: {'TRAIN' if training else 'PLAY'}")
 
         self.model = ActorCritic().to(self.device)
-        self.trainer = PPOTrainer(self.model, self.device)
         self.input = InputController(hwnd)
 
-        if not self.trainer.load_checkpoint():
-            print("[PPOAgent] No checkpoint found — starting fresh.")
+        self._trainer: PPOTrainer | None = None
+        if training:
+            self._trainer = PPOTrainer(self.model, self.device)
+            if not self._trainer.load_checkpoint():
+                print("[PinballAgent] No checkpoint — starting fresh.")
+        else:
+            # In play mode, try to load PPO checkpoint for inference
+            trainer = PPOTrainer(self.model, self.device)
+            if trainer.load_checkpoint():
+                print("[PinballAgent] Loaded checkpoint for inference.")
+            else:
+                print("[PinballAgent] No checkpoint found — using random weights.")
+            self.model.eval()
+
+    # ------------------------------------------------------------------ #
 
     def act(self, obs: Observation) -> tuple[bool, bool, bool]:
-        """Decide action, store transition, trigger update when ready.
+        """Decide action from observation, apply to game, optionally train.
 
         Returns:
             (left_flipper, right_flipper, plunger)
         """
-        phase = obs.game_phase
         left = right = plunger = False
+        phase = obs.game_phase
 
         if phase == GamePhase.GAME_OVER:
             self.input.restart_game()
@@ -62,47 +79,49 @@ class PPOAgent:
             right = bool(action_np[1])
             plunger = bool(action_np[2])
 
-            self._store_and_update(obs, state_vec, diff_processed,
-                                   action_np, log_prob.item(), value.item())
+            if self.training and self._trainer is not None:
+                self._record_transition(obs, state_vec, diff_processed,
+                                        action_np, log_prob.item(), value.item())
 
         self.input.apply_actions(left, right, plunger)
         return left, right, plunger
 
-    def get_train_stats(self) -> list[str]:
-        """Returns display lines for the debug overlay."""
-        lines = [f"Updates: {self.trainer.total_updates}"]
-        if self.trainer.episode_rewards:
-            avg = np.mean(self.trainer.episode_rewards[-5:])
+    def get_overlay_lines(self) -> list[str]:
+        """Returns debug lines for the render overlay (training stats)."""
+        if self._trainer is None:
+            return []
+        lines = [f"Updates: {self._trainer.total_updates}"]
+        if self._trainer.episode_rewards:
+            avg = np.mean(self._trainer.episode_rewards[-5:])
             lines.append(f"Avg reward: {avg:.1f}")
         return lines
 
     def save(self):
-        self.trainer.save_checkpoint()
+        if self._trainer is not None:
+            self._trainer.save_checkpoint()
 
     def release(self):
         self.input.release_all()
 
     # ------------------------------------------------------------------ #
-    #  Internal                                                            #
-    # ------------------------------------------------------------------ #
 
-    def _store_and_update(self, obs: Observation, state_vec, diff_processed,
-                          action_np, log_prob, value):
-        signals: RewardSignals = getattr(obs, "_signals", None)
-        if signals is None:
+    def _record_transition(self, obs: Observation, state_vec, diff_processed,
+                           action_np, log_prob, value):
+        signals: RewardSignals | None = getattr(obs, "_signals", None)
+        if signals is None or self._trainer is None:
             return
 
         phase = obs.game_phase
 
-        # Ball drain penalty: stored on transition back to LAUNCHING
-        if signals.ball_drained and state_vec is not None:
-            self.trainer.store_transition(
+        # Drain penalty — stored as a terminal transition
+        if signals.ball_drained:
+            self._trainer.store_transition(
                 diff_processed, state_vec, np.zeros(3),
-                self.trainer.BALL_LOST_PENALTY, 0.0, 0.0, True,
+                self._trainer.BALL_LOST_PENALTY, 0.0, 0.0, True,
             )
-            print(f"[PPOAgent] Ball drained — penalty {self.trainer.BALL_LOST_PENALTY}")
+            print(f"[Agent] Ball drained — penalty {self._trainer.BALL_LOST_PENALTY}")
 
-        reward = self.trainer.compute_reward(
+        reward = self._trainer.compute_reward(
             signals.score_delta,
             ball_lost=False,
             action=action_np,
@@ -111,15 +130,15 @@ class PPOAgent:
         )
 
         if signals.launched:
-            print(f"[PPOAgent] Launched! +{self.trainer.LAUNCH_REWARD:.1f}")
+            print(f"[Agent] Launched! +{self._trainer.LAUNCH_REWARD:.1f}")
         if signals.score_delta > 0:
-            print(f"[PPOAgent] Score +{signals.score_delta} → "
-                  f"+{signals.score_delta * self.trainer.SCORE_REWARD_SCALE:.2f}")
+            scale = self._trainer.SCORE_REWARD_SCALE
+            print(f"[Agent] Score +{signals.score_delta} → +{signals.score_delta * scale:.2f}")
 
-        self.trainer.store_transition(
+        self._trainer.store_transition(
             diff_processed, state_vec, action_np,
             reward, value, log_prob, False,
         )
 
-        if self.trainer.ready():
-            self.trainer.update()
+        if self._trainer.ready():
+            self._trainer.update()
